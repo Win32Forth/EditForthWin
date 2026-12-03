@@ -42,6 +42,7 @@ private:
     CodeEdit *editAt(int index) const;
     void addEditor(CodeEdit *edit, const QString &title);
     void wire(CodeEdit *edit);
+    void noticeAskCaret(CodeEdit *edit);
     bool saveEdit(CodeEdit *edit);
     bool saveEditAs(CodeEdit *edit);
     bool maybeSave(CodeEdit *edit);

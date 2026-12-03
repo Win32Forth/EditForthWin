@@ -8,6 +8,7 @@ class QLabel;
 class QPaintEvent;
 class QResizeEvent;
 class QShowEvent;
+class QTextDocument;
 
 // Forth source editor: monospace text plus a line-number gutter.
 class CodeEdit : public QPlainTextEdit {
@@ -30,6 +31,10 @@ public:
     QString wordAtCursor() const;
     int utf8OffsetOfWord() const;
     void relayoutChrome();
+    // QPlainTextEdit::setDocument is not virtual. Callers that hold a CodeEdit*
+    // hit this so a shared document gets one Forth highlighter.
+    void setDocument(QTextDocument *document);
+    void refreshHighlight();
 
     // line is 1-based, or 0 when the header has no stamp.
     // utf8Off and utf8Len are byte offsets in the file text.
@@ -49,11 +54,14 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
+    void leaveEvent(QEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
 
 private:
     void updateGutterWidth();
+    void ensureHighlight();
     void updateGutter(const QRect &rect, int dy);
     void applyWrap();
     void revealPosition(int position);

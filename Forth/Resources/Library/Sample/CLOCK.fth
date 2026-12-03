@@ -25,18 +25,6 @@
 only forth also graphics
 \ FILE-ECHO on
 
-: ," 	( " text" -- )
-		[CHAR] " PARSE HERE OVER 1+ ALLOT PLACE ALIGN ;
-
-\ eForth FOR/NEXT: n through 0 inclusive (8 FOR runs 9 times).
-\ .= does 1- first so it emits n characters. A bare 1- UNTIL exits
-\ on the first nonzero count under ANS, and BAR-HEADER then spins.
-: FOR	( n -- ) ( C: -- a1 )
-		POSTPONE >R HERE ; IMMEDIATE
-
-: NEXT	( C: a1 -- )
-		?COMP	POSTPONE R> POSTPONE 1- POSTPONE DUP POSTPONE >R
-		POSTPONE 0< POSTPONE UNTIL POSTPONE R> POSTPONE DROP ; IMMEDIATE
 
 : HMS 	( -- hour min sec )
 		TIME&DATE 					\ ( -- sec min hour day month year )
@@ -218,12 +206,18 @@ VARIABLE LAST-MO        VARIABLE LAST-YR
                        ?DAY  4DUP .R-DATE  .B-DATE
                        KEY?     IF      KEY
                                         27 =
-                                        IF     0 21 AT ABORT
+                                        IF     0 21 AT EXIT
                                         THEN
                                 THEN
                 AGAIN  ;
 
+ONLY FORTH ALSO DEFINITIONS GRAPHICS
+
 : CLOCK	( -- )
-			TIC/TOK ;
+			TIC/TOK
+            WINDOW-OFF ;
+
+\ Console CR. GRAPHICS CR calls EMIT, and EMIT opens the window.
+PREVIOUS
 
 .( CLOCK to run the Clock ) CR

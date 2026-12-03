@@ -22,11 +22,17 @@ qt_add_executable(editforthwin WIN32
     src/AskForthSession.cpp
     src/AskForthEmbed.cpp
     src/ForthStackEffect.cpp
+    src/ForthStackCatalog.cpp
+    src/ForthGlossary.cpp
+    src/ForthSourceHighlight.cpp
 )
 
 qt_add_executable(stackcheck
     src/stackcheck_main.cpp
     src/ForthStackEffect.cpp
+    src/ForthStackCatalog.cpp
+    src/ForthGlossary.cpp
+    src/ForthSourceHighlight.cpp
 )
 target_link_libraries(stackcheck PRIVATE Qt6::Core)
 

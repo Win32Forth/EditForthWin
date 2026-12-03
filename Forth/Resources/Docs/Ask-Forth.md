@@ -69,7 +69,7 @@ To **fine-tune** a local model for 64Forth style (MLX → Ollama), see repo root
 3. Optionally leave **Include Library context** on (default folder **`~/Documents/EditForth/Library/Sample`**; **Library…** to change).  
 4. Optionally leave **Fetch URLs in Prompt** on. If the Prompt contains `http://` or `https://` links, EditForth fetches those pages (plain text / HTML stripped), caps the excerpts, and adds them to the model context before Ask / Agent Enhance Reply.  
 5. Optionally turn on **Include web search** (default **off**). EditForth searches the web (DuckDuckGo Lite, no API key) using the Prompt text and adds top hit titles, URLs, and snippets to the model context.  
-6. Optionally turn on **Tool agent** (default **off**). The model may call `web_search`, `fetch_url`, or `library_search` before answering (Ollama tools; needs a tools-capable model such as `qwen2.5-coder:7b`). Slower; use **Show Agent Transcript** to see tool steps. When Tool agent is on, automatic URL fetch / web search are skipped.  
+6. Optionally turn on **Tool agent** (default **off**). The model may call `web_search`, `fetch_url`, `library_search`, `stack_effect`, `search_reference`, or `ask_user` before answering (Ollama tools; needs a tools-capable model such as `qwen2.5-coder:7b`). Slower; use **Show Agent Transcript** to see tool steps. When Tool agent is on, automatic URL fetch / web search are skipped.  
 7. Click **Ask** (below the Prompt, on the right). EditForth creates **`~/Documents/EditForth/AskForth/AskForth-N.fth`**, writes an F-PC block-comment header (`\\` … `{`) with the active **model**, **temperature**, any checked options (**Include Library context** with Library path / retrieve mode / max snippets / context lines / max characters, **Fetch URLs**, **web search**, **Tool agent**), and a **Prompt:** section, then **streams the model reply into that tab**.  
 8. Click **Agent Enhance Reply** to improve the answer in one step: a headless `64Forth --agent` run (Library **Autoload** always on) captures a transcript, then the model appends an **`Agent Enhanced Reply`** section to the same file.  
 9. Hand-edit the file as needed (model prose/comments are often not loadable as-is), then use the status-strip **INCLUDE** button to load it into the live companion.
@@ -175,8 +175,21 @@ Default **off**. When on, Ask and Agent Enhance Reply run an Ollama **tool loop*
 | `web_search` | DuckDuckGo Lite search → titles / URLs / snippets |
 | `fetch_url` | Fetch one http(s) page → plain text excerpt |
 | `library_search` | Library (+ Reference) excerpts via keyword / hybrid / semantic retrieve |
+| `stack_effect` | Trace a colon definition or fragment. Copy a comment marked copy |
+| `search_reference` | Other lines in the open reference file. The caret excerpt is still what the prompt sends |
+| `ask_user` | One question, with up to three choices. The answer is recorded as the next `\ Prompt` block |
 
-Status notes look like `· Tools 2 call(s)/2 round(s)`. The AskForth file gets `\ Tool agent:` audit lines. Turn on **Show Agent Transcript** to read `→ tool(…)` / `← …` steps. Automatic **Fetch URLs** / **Include web search** are disabled while Tool agent is on (the model calls those tools itself). Passive **Include Library context** still runs when enabled.
+Status notes look like `· Tools 2 call(s)/2 round(s)`. A clipped history, instruction file, or caret excerpt adds ` · context clipped`. The AskForth file gets `\ Tool agent:` audit lines. Turn on **Show Agent Transcript** to read `→ tool(…)` / `← …` steps. Automatic **Fetch URLs** / **Include web search** are disabled while Tool agent is on (the model calls those tools itself). Passive **Include Library context** still runs when enabled.
+
+## Skill, Recent, and Stack Picture
+
+The Prompt row has a Skill menu: (none), Explain, Word, Review, or Port. The text lives in `Documents\EditForthWin\Library\AskForth\<skill>.txt`. A prompt that starts with `/explain`, `/word`, `/review`, or `/port`, then a space, uses that skill for one Ask. The session file keeps the slash. The model sees the rest. An empty rest sets the status to `Add a question after /explain.` (or the skill that was typed).
+
+Every Ask includes `Documents\EditForthWin\AskForth\INSTRUCTIONS.txt`. The first Ask creates that file from the shipped copy. The newest three prompts stay in full. Older prompts become one line. A long prompt or the previous live section keeps its end.
+
+Reference sends the lines around the caret in the open file (40 lines each side). Ask Forth does not write that file. Recent reopens an older `AskForth-N.fth`. Previous draft makes the last commented-out section live again and leaves the header.
+
+Chat and Stack Picture share the panel. Stack Picture follows the caret in the open `.fth`, `.fs`, or `.f` file, including an untitled buffer and the split pane that last moved the caret. The left side is the data stack after the word just before the caret. The right side lists catalog words whose inputs match that stack. The list does not insert text.
 
 ## Web browser tab
 

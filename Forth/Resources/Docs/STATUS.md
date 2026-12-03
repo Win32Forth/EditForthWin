@@ -1,3 +1,7 @@
+# EditForthWin 2.8.4
+
+Windows ARM64 is `2.8.4` and x64 is `2.8.4-x64`, both stamped Dec 2, 2026 3:19 PM. This tree matches Mac EditForth 2.8.4 for editor coloring, Ask Forth skills, and Stack Picture. The history below is the Mac status log. The Windows kernel log is `README.md` and `REMAINING.md`.
+
 # 64Forth development status
 
 **Current:** **2.3.6** (build **15**) — shipped  

@@ -8,9 +8,9 @@
         EXPORT kernel_built
         EXPORT kernel_console
 
-kernel_version  DCB     "2.7.6", 0
+kernel_version  DCB     "2.8.4", 0
         ALIGN   8
-kernel_built    DCB     "Nov 24, 2026 3:29 PM", 0
+kernel_built    DCB     "Dec 2, 2026 3:19 PM", 0
         ALIGN   8
 kernel_console  DCB     "EditForthWin Arm64", 0
         ALIGN   8

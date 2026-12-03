@@ -9,9 +9,9 @@ PUBLIC kernel_version
 PUBLIC kernel_built
 PUBLIC kernel_console
 
-kernel_version DB "2.7.6-x64", 0
+kernel_version DB "2.8.4-x64", 0
 ALIGN 8
-kernel_built DB "Nov 24, 2026 3:29 PM", 0
+kernel_built DB "Dec 2, 2026 3:19 PM", 0
 ALIGN 8
 kernel_console DB "EditForthWin x64", 0
 ALIGN 8

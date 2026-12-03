@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ForthStackCatalog.h"
+
 #include <QString>
 #include <QStringList>
 
@@ -9,6 +11,8 @@
 namespace ForthStackEffect {
 
 QString promptRule();
+QString patternLineText();
+ForthStackCatalog::Picture picture(const QString &source, int caret);
 // Empty when the text has no closed colon definition.
 QString report(const QString &source);
 QString toolResult(const QString &source);

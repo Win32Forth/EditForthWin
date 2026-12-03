@@ -562,6 +562,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         const auto raw = static_cast<quintptr>(m_splitPick->itemData(index).toULongLong());
         attachSplit(reinterpret_cast<CodeEdit *>(raw));
     });
+    connect(m_splitEdit, &CodeEdit::cursorPositionChanged, this, [this] { noticeAskCaret(m_splitEdit); });
+    connect(m_splitEdit, &QPlainTextEdit::textChanged, this, [this] {
+        if (m_splitEdit->hasFocus() ||
+            (m_splitEdit->viewport() != nullptr && m_splitEdit->viewport()->hasFocus()))
+            noticeAskCaret(m_splitEdit);
+    });
     connect(m_splitEdit, &CodeEdit::viewWordRequested, this, &MainWindow::viewWord);
     connect(m_splitEdit, &CodeEdit::breakWordRequested, this, &MainWindow::breakWord);
     connect(m_splitEdit, &CodeEdit::runToRequested, this, &MainWindow::runToHere);
@@ -635,6 +641,33 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
                 paths << QFileInfo(path).absoluteFilePath();
         }
         return paths;
+    });
+    m_askPanel->setCaretReader([this](const QString &path, QString *text, int *caret) {
+        if (text == nullptr || caret == nullptr)
+            return false;
+        const QString want = QFileInfo(path).absoluteFilePath();
+        if (m_splitEdit != nullptr && m_splitSource != nullptr && m_right != nullptr && m_right->isVisible() &&
+            (m_splitEdit->hasFocus() ||
+             (m_splitEdit->viewport() != nullptr && m_splitEdit->viewport()->hasFocus()))) {
+            const QString splitPath = m_splitSource->property(kPath).toString();
+            if (!splitPath.isEmpty() &&
+                QFileInfo(splitPath).absoluteFilePath().compare(want, Qt::CaseInsensitive) == 0) {
+                *text = m_splitEdit->toPlainText();
+                *caret = m_splitEdit->textCursor().position();
+                return true;
+            }
+        }
+        for (int i = 0; i < m_tabs->count(); ++i) {
+            CodeEdit *edit = editAt(i);
+            if (edit == nullptr)
+                continue;
+            if (edit->property(kPath).toString().compare(want, Qt::CaseInsensitive) == 0) {
+                *text = edit->toPlainText();
+                *caret = edit->textCursor().position();
+                return true;
+            }
+        }
+        return false;
     });
     m_askPanel->setTabReader([this](const QString &path, QString *text) {
         if (text == nullptr)
@@ -1249,6 +1282,18 @@ void MainWindow::addEditor(CodeEdit *edit, const QString &title) {
     refreshStatus();
 }
 
+void MainWindow::noticeAskCaret(CodeEdit *edit) {
+    if (m_askPanel == nullptr || edit == nullptr)
+        return;
+    QString path;
+    if (edit == m_splitEdit && m_splitSource != nullptr)
+        path = m_splitSource->property(kPath).toString();
+    else
+        path = edit->property(kPath).toString();
+    const QTextCursor cursor = edit->textCursor();
+    m_askPanel->noteCaret(path, edit->toPlainText(), cursor.position());
+}
+
 void MainWindow::wire(CodeEdit *edit) {
     connect(edit->document(), &QTextDocument::modificationChanged, this, [this, edit] {
         refreshTitle(edit);
@@ -1256,6 +1301,11 @@ void MainWindow::wire(CodeEdit *edit) {
     connect(edit, &CodeEdit::cursorPositionChanged, this, [this, edit] {
         if (edit == currentEdit())
             refreshStatus();
+        noticeAskCaret(edit);
+    });
+    connect(edit, &QPlainTextEdit::textChanged, this, [this, edit] {
+        if (edit->hasFocus() || (edit->viewport() != nullptr && edit->viewport()->hasFocus()))
+            noticeAskCaret(edit);
     });
     connect(edit, &CodeEdit::viewWordRequested, this, &MainWindow::viewWord);
     connect(edit, &CodeEdit::breakWordRequested, this, &MainWindow::breakWord);

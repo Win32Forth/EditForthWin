@@ -3,7 +3,29 @@
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$redist = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Redist\MSVC'
+$redistCandidates = @(
+    'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Redist\MSVC'
+)
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path -LiteralPath $vswhere) {
+    $installs = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    foreach ($install in $installs) {
+        if ($install) {
+            $redistCandidates += (Join-Path $install 'VC\Redist\MSVC')
+        }
+    }
+}
+$redist = $null
+foreach ($candidate in $redistCandidates) {
+    if (Test-Path -LiteralPath $candidate) {
+        $redist = $candidate
+        break
+    }
+}
+if (-not $redist) {
+    Write-Error "VC redist was not found."
+    exit 1
+}
 $ver = Get-ChildItem -LiteralPath $redist -Directory |
     Where-Object { $_.Name -match '^\d' } |
     Sort-Object Name -Descending |

@@ -1,5 +1,7 @@
 #include "ForthStackEffect.h"
 
+#include "ForthStackCatalog.h"
+
 #include <QHash>
 #include <QPair>
 #include <QRegularExpression>
@@ -38,6 +40,9 @@ struct Token {
     QString text;
     int line = 1;
     TokenKind kind = TokenKind::Word;
+    int start = 0;
+    int wordEnd = 0;
+    int end = 0;
 };
 
 struct UserWord {
@@ -421,8 +426,15 @@ public:
     };
 
     Outcome run(const QString &name, int line);
+    struct Live {
+        QVector<ForthStackCatalog::Slot> items;
+        QString note;
+        bool offers = false;
+    };
+    Live livePicture();
 
 private:
+    QVector<ForthStackCatalog::Slot> liveArguments();
     bool skipEffects() const { return m_unreachable || m_gaveUp; }
     void note(const QString &text);
     void step();
@@ -570,7 +582,8 @@ QVector<Token> tokenize(const QString &source) {
                 break;
             bump();
         }
-        const QString text = source.mid(start, index - start);
+        const int wordEnd = index;
+        const QString text = source.mid(start, wordEnd - start);
         if (text == QLatin1String("\\")) {
             while (index < n && source.at(index) != QLatin1Char('\n'))
                 bump();
@@ -579,36 +592,52 @@ QVector<Token> tokenize(const QString &source) {
         if (text == QLatin1String("(")) {
             const QString body = readParenBody();
             if (body.contains(QStringLiteral("--")))
-                tokens.append(Token{body, startLine, TokenKind::StackComment});
+                tokens.append(Token{body, startLine, TokenKind::StackComment, start, wordEnd, index});
             continue;
         }
         if (text == QLatin1String(".(")) {
             readParenBody();
-            tokens.append(Token{QStringLiteral(".("), startLine, TokenKind::Word});
+            tokens.append(Token{QStringLiteral(".("), startLine, TokenKind::Word, start, wordEnd, index});
             continue;
         }
         if (text == QLatin1String(".\"") || text == QLatin1String("S\"") || text == QLatin1String("C\"") ||
             text == QLatin1String("ABORT\"") || text == QLatin1String("S\\\"")) {
             skipQuoted(text == QLatin1String("S\\\""));
-            tokens.append(Token{text, startLine, TokenKind::Word});
+            tokens.append(Token{text, startLine, TokenKind::Word, start, wordEnd, index});
             continue;
         }
-        tokens.append(Token{text, startLine, TokenKind::Word});
+        tokens.append(Token{text, startLine, TokenKind::Word, start, wordEnd, index});
     }
     return tokens;
 }
 
 class Analyzer {
 public:
-    explicit Analyzer(const QString &source) : m_tokens(tokenize(source)) {}
+    explicit Analyzer(const QString &source) : m_source(source), m_tokens(tokenize(source)) {}
     QVector<DefResult> definitions(int limit);
+    ForthStackCatalog::Picture picture(int caret);
 
 private:
+    struct ColonSpan {
+        QString name;
+        Token colon;
+        Token nameToken;
+        QVector<Token> body;
+        bool closed = false;
+        int end = 0;
+        int nextIndex = 0;
+    };
+
     bool definingEffect(const QString &word, Pattern *pattern) const;
     QString takeName();
     void skipCode();
     void parseColon();
+    void stepTopLevel();
+    bool lookColon(int colonIndex, ColonSpan *span) const;
+    bool takePictureColon(int caret, ForthStackCatalog::Picture *out);
+    ForthStackCatalog::Picture tracePicture(const ColonSpan &span, int caret) const;
 
+    QString m_source;
     QVector<Token> m_tokens;
     int m_index = 0;
     int m_base = 10;
@@ -625,50 +654,174 @@ QVector<DefResult> Analyzer::definitions(int limit) {
             ++m_index;
             continue;
         }
-        const QString word = token.text.toUpper();
-        if (word == QLatin1String(":")) {
+        if (token.text.toUpper() == QLatin1String(":")) {
             parseColon();
             continue;
         }
-        if (word == QLatin1String("CODE")) {
-            skipCode();
-            continue;
-        }
-        if (word == QLatin1String("HEX")) {
-            m_base = 16;
-            ++m_index;
-            continue;
-        }
-        if (word == QLatin1String("DECIMAL")) {
-            m_base = 10;
-            ++m_index;
-            continue;
-        }
-        if (word == QLatin1String("IMMEDIATE")) {
-            if (m_hasLast && m_users.contains(m_lastDefined.toUpper())) {
-                UserWord user = m_users.value(m_lastDefined.toUpper());
-                user.immediate = true;
-                m_users.insert(m_lastDefined.toUpper(), user);
-            }
-            ++m_index;
-            continue;
-        }
-        Pattern defined;
-        if (definingEffect(word, &defined)) {
-            const QString name = takeName();
-            if (name.isEmpty())
-                continue;
-            UserWord user;
-            user.hasPattern = true;
-            user.pattern = defined;
-            m_users.insert(name.toUpper(), user);
-            m_lastDefined = name;
-            m_hasLast = true;
-            continue;
-        }
-        ++m_index;
+        stepTopLevel();
     }
     return m_results;
+}
+
+void Analyzer::stepTopLevel() {
+    const Token token = m_tokens.at(m_index);
+    const QString word = token.text.toUpper();
+    if (word == QLatin1String("CODE")) {
+        skipCode();
+        return;
+    }
+    if (word == QLatin1String("HEX")) {
+        m_base = 16;
+        ++m_index;
+        return;
+    }
+    if (word == QLatin1String("DECIMAL")) {
+        m_base = 10;
+        ++m_index;
+        return;
+    }
+    if (word == QLatin1String("IMMEDIATE")) {
+        if (m_hasLast && m_users.contains(m_lastDefined.toUpper())) {
+            UserWord user = m_users.value(m_lastDefined.toUpper());
+            user.immediate = true;
+            m_users.insert(m_lastDefined.toUpper(), user);
+        }
+        ++m_index;
+        return;
+    }
+    Pattern defined;
+    if (definingEffect(word, &defined)) {
+        const QString name = takeName();
+        if (name.isEmpty())
+            return;
+        UserWord user;
+        user.hasPattern = true;
+        user.pattern = defined;
+        m_users.insert(name.toUpper(), user);
+        m_lastDefined = name;
+        m_hasLast = true;
+        return;
+    }
+    ++m_index;
+}
+
+bool Analyzer::lookColon(int colonIndex, ColonSpan *span) const {
+    int cursor = colonIndex + 1;
+    if (cursor >= m_tokens.size() || m_tokens.at(cursor).kind != TokenKind::Word)
+        return false;
+    span->colon = m_tokens.at(colonIndex);
+    span->nameToken = m_tokens.at(cursor);
+    const QString raw = span->nameToken.text;
+    span->name = raw.toUpper() == QLatin1String("NONAME") ? QStringLiteral(":NONAME") : raw;
+    ++cursor;
+    span->closed = false;
+    span->end = span->nameToken.end;
+    span->body.clear();
+    while (cursor < m_tokens.size()) {
+        const Token token = m_tokens.at(cursor);
+        if (token.kind == TokenKind::Word && token.text == QLatin1String(";")) {
+            span->closed = true;
+            span->end = token.end;
+            ++cursor;
+            break;
+        }
+        span->body.append(token);
+        span->end = token.end;
+        ++cursor;
+    }
+    span->nextIndex = cursor;
+    return true;
+}
+
+ForthStackCatalog::Picture Analyzer::picture(int caret) {
+    caret = qMax(0, caret);
+    while (m_index < m_tokens.size()) {
+        const Token token = m_tokens.at(m_index);
+        if (token.kind == TokenKind::StackComment) {
+            if (token.start < caret && caret < token.end)
+                return ForthStackCatalog::outsidePicture();
+            ++m_index;
+            continue;
+        }
+        if (token.start > caret)
+            return ForthStackCatalog::outsidePicture();
+        if (token.text.toUpper() == QLatin1String(":")) {
+            ForthStackCatalog::Picture hit;
+            if (takePictureColon(caret, &hit))
+                return hit;
+            continue;
+        }
+        if (token.start >= caret || caret < token.wordEnd)
+            return ForthStackCatalog::outsidePicture();
+        stepTopLevel();
+    }
+    return ForthStackCatalog::outsidePicture();
+}
+
+bool Analyzer::takePictureColon(int caret, ForthStackCatalog::Picture *out) {
+    ColonSpan span;
+    if (!lookColon(m_index, &span)) {
+        ++m_index;
+        return false;
+    }
+    if (span.closed && caret >= span.end) {
+        parseColon();
+        return false;
+    }
+    if (caret < span.colon.start) {
+        *out = ForthStackCatalog::outsidePicture();
+        return true;
+    }
+    m_index = span.nextIndex;
+    *out = tracePicture(span, caret);
+    return true;
+}
+
+ForthStackCatalog::Picture Analyzer::tracePicture(const ColonSpan &span, int caret) const {
+    if (caret < span.nameToken.end) {
+        ForthStackCatalog::Picture picture;
+        picture.definition = span.name;
+        picture.offersWords = true;
+        return picture;
+    }
+    QVector<Token> body;
+    QString word;
+    QString partial;
+    for (const Token &token : span.body) {
+        if (token.start > caret)
+            break;
+        if (token.kind == TokenKind::StackComment) {
+            if (caret < token.end)
+                break;
+            body.append(token);
+            continue;
+        }
+        if (caret < token.wordEnd) {
+            const int length = caret - token.start;
+            if (length > 0)
+                partial = m_source.mid(token.start, length);
+            break;
+        }
+        body.append(token);
+        word = token.text;
+        if (caret <= token.end)
+            break;
+    }
+    Tracer tracer(body, m_base, m_users);
+    const Tracer::Live live = tracer.livePicture();
+    ForthStackCatalog::Picture picture;
+    picture.definition = span.name;
+    picture.word = word;
+    picture.partial = partial;
+    picture.stackText = QString();
+    QStringList names;
+    for (const ForthStackCatalog::Slot &slot : live.items)
+        names << slot.text;
+    picture.stackText = names.join(QLatin1Char(' '));
+    picture.items = live.offers ? live.items : QVector<ForthStackCatalog::Slot>{};
+    picture.offersWords = live.offers;
+    picture.note = live.note;
+    return picture;
 }
 
 bool Analyzer::definingEffect(const QString &word, Pattern *pattern) const {
@@ -768,6 +921,48 @@ Tracer::Outcome Tracer::run(const QString &name, int line) {
         step();
     clearQdup();
     return finish(name, line);
+}
+
+QVector<ForthStackCatalog::Slot> Tracer::liveArguments() {
+    QHash<int, QString> names;
+    QSet<QString> used;
+    QVector<ForthStackCatalog::Slot> found;
+    int cursor = 0;
+    while (cursor < m_data.size()) {
+        const Cell cell = m_data.at(cursor);
+        const bool wide = cell.hasPair && cursor + 1 < m_data.size() && m_data.at(cursor + 1).hasPair &&
+                          m_data.at(cursor + 1).pair == cell.pair;
+        const QString name = display(cell, names, used);
+        if (wide) {
+            names.insert(m_data.at(cursor + 1).id, name);
+            cursor += 2;
+        } else {
+            ++cursor;
+        }
+        const bool literal = cell.hasLiteral || (wide && m_data.at(cursor - 1).hasLiteral);
+        found.append(ForthStackCatalog::Slot::fromTrace(name, wide ? 2 : 1, literal));
+    }
+    return found;
+}
+
+Tracer::Live Tracer::livePicture() {
+    while (m_index < m_body.size())
+        step();
+    if (m_gaveUp || m_broken) {
+        const QString note = detailText();
+        return Live{{}, note.isEmpty() ? QStringLiteral("not inferred") : note, false};
+    }
+    if (m_hasQdup)
+        return Live{{}, QStringLiteral("?DUP was not followed by IF. The stack has two pictures."), false};
+    const QVector<ForthStackCatalog::Slot> found = liveArguments();
+    QStringList notes;
+    if (m_unreachable)
+        notes << QStringLiteral("This path does not continue.");
+    if (m_sawFloat)
+        notes << QStringLiteral("The float stack is separate and was not checked.");
+    if (!m_frames.isEmpty())
+        notes << QStringLiteral("Inside control flow. This is the stack on the current path.");
+    return Live{found, notes.join(QLatin1Char(' ')), !m_unreachable};
 }
 
 QVector<Cell> *Tracer::finishExits() {
@@ -2159,6 +2354,12 @@ QString formatReport(const QVector<DefResult> &defs) {
 
 } // namespace
 
+QString patternLineText() { return kPatternLines; }
+
+ForthStackCatalog::Picture picture(const QString &source, int caret) {
+    return Analyzer(source).picture(caret);
+}
+
 QString promptRule() {
     return QStringLiteral(
         "A deterministic stack model traces colon definitions from an empty data stack. An underflow is an input; "
@@ -2262,6 +2463,63 @@ QStringList selfCheckFailures() {
     const QString swap = toolResult(QStringLiteral("SWAP"));
     if (!swap.contains(QStringLiteral("( x1 x2 -- x2 x1 )")))
         fails << QStringLiteral("tool SWAP:\n%1").arg(swap);
+    const auto pictureAt = [](const QString &marked) {
+        const int at = marked.indexOf(QStringLiteral("@@"));
+        QString source = marked;
+        source.remove(at, 2);
+        return picture(source, at);
+    };
+    const ForthStackCatalog::Picture start = pictureAt(QStringLiteral(": T @@ DUP ;"));
+    if (start.definition != QLatin1String("T") || !start.word.isEmpty() || !start.offersWords || !start.items.isEmpty())
+        fails << QStringLiteral("picture start %1").arg(start.headline());
+    const ForthStackCatalog::Picture quote = pictureAt(QStringLiteral(": T S\" hi\" @@ ;"));
+    QStringList quoteKinds;
+    for (const ForthStackCatalog::Slot &slot : quote.items)
+        quoteKinds << slot.kind;
+    const ForthStackCatalog::Word *typeWord = ForthStackCatalog::word(QStringLiteral("TYPE"));
+    const ForthStackCatalog::Word *equalWord = ForthStackCatalog::word(QStringLiteral("="));
+    if (quote.word != QLatin1String("S\"") || quoteKinds != QStringList{QStringLiteral("c-addr"), QStringLiteral("u")} ||
+        !quote.offersWords || typeWord == nullptr || !typeWord->fits(quote.items) || equalWord == nullptr ||
+        equalWord->fits(quote.items))
+        fails << QStringLiteral("picture S\" %1").arg(quote.stackText);
+    const ForthStackCatalog::Picture typing = pictureAt(QStringLiteral(": T S\" hi\" TY@@PE ;"));
+    QStringList typingKinds;
+    for (const ForthStackCatalog::Slot &slot : typing.items)
+        typingKinds << slot.kind;
+    if (typing.partial != QLatin1String("TY") || typingKinds != QStringList{QStringLiteral("c-addr"), QStringLiteral("u")})
+        fails << QStringLiteral("picture typing %1").arg(typing.partial);
+    else {
+        const QVector<ForthStackCatalog::Word> menu = ForthStackCatalog::fitting(typing.items, typing.partial);
+        bool sawType = false;
+        bool sawDup = false;
+        for (const ForthStackCatalog::Word &entry : menu) {
+            if (entry.name == QLatin1String("TYPE"))
+                sawType = true;
+            if (entry.name == QLatin1String("DUP"))
+                sawDup = true;
+        }
+        if (!sawType || sawDup)
+            fails << QStringLiteral("picture TY menu");
+    }
+    const ForthStackCatalog::Picture unknown = pictureAt(QStringLiteral(": T ZORCH @@ ;"));
+    if (unknown.offersWords || !unknown.note.contains(QStringLiteral("ZORCH")))
+        fails << QStringLiteral("picture ZORCH %1").arg(unknown.note);
+    const ForthStackCatalog::Picture outside = pictureAt(QStringLiteral("@@ : T DUP ;"));
+    if (outside.showsColumns())
+        fails << QStringLiteral("picture outside %1").arg(outside.headline());
+    const ForthStackCatalog::Picture sum = pictureAt(QStringLiteral(": T 10 20 @@ ;"));
+    const ForthStackCatalog::Word *plusWord = ForthStackCatalog::word(QStringLiteral("+"));
+    if (plusWord == nullptr || !plusWord->fits(sum.items))
+        fails << QStringLiteral("picture literals %1").arg(sum.stackText);
+    const ForthStackCatalog::Picture called = pictureAt(QStringLiteral(": DOUBLE DUP + ;\n: QUAD DOUBLE @@ ;"));
+    if (called.definition != QLatin1String("QUAD") || called.word != QLatin1String("DOUBLE") || called.items.size() != 1)
+        fails << QStringLiteral("picture call %1 %2 %3").arg(called.definition, called.word).arg(called.items.size());
+    const ForthStackCatalog::Picture open = pictureAt(QStringLiteral(": T S\" hi\" @@"));
+    if (open.word != QLatin1String("S\"") || !open.offersWords)
+        fails << QStringLiteral("picture open");
+    const ForthStackCatalog::Picture wide = pictureAt(QStringLiteral(": T S>D @@ ;"));
+    if (wide.items.size() != 1 || wide.items.first().kind != QLatin1String("d") || wide.items.first().cells != 2)
+        fails << QStringLiteral("picture S>D %1").arg(wide.stackText);
     return fails;
 }
 

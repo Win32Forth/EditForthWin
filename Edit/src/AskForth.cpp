@@ -2,6 +2,7 @@
 
 #include "AskForthSession.h"
 #include "CodeEdit.h"
+#include "ForthStackCatalog.h"
 #include "ForthStackEffect.h"
 
 #include <QEvent>
@@ -28,7 +29,11 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QButtonGroup>
 #include <QLineEdit>
+#include <QMenu>
+#include <QScrollArea>
+#include <QStackedWidget>
 #include <QListWidget>
 #include <QListWidgetItem>
 #include <QNetworkAccessManager>
@@ -473,6 +478,9 @@ class AskForthPanel::Worker : public QObject {
 public:
     Worker() = default;
 
+    void setHost(AskForthPanel *panel) { m_host = panel; }
+    void noteCancel() { m_cancel.store(true); }
+
 public slots:
     void start(const QVariant &payload);
     void cancel();
@@ -505,6 +513,8 @@ private:
     QEventLoop *m_loop = nullptr;
     QProcess *m_proc = nullptr;
     std::atomic<bool> m_cancel{false};
+    bool m_askedUser = false;
+    QPointer<AskForthPanel> m_host;
 };
 
 void AskForthPanel::Worker::ensureNam() {
@@ -826,15 +836,56 @@ QString AskForthPanel::Worker::runTools(const QVariantMap &job, const QString &s
             QStringLiteral("Trace a Forth colon definition or fragment from an empty data stack. An underflow is an input. "
                            "Returns comments marked copy, or not inferred. Copy a comment marked copy."),
             QStringLiteral("source"));
+    addTool(QStringLiteral("search_reference"),
+            QStringLiteral("Search the read-only reference file already open in the editor. Returns matching lines with "
+                           "line numbers. Use this for a word or phrase that is not in the caret excerpt. Does not "
+                           "modify the file."),
+            QStringLiteral("query"));
+    {
+        QJsonObject parameters;
+        parameters.insert(QStringLiteral("type"), QStringLiteral("object"));
+        QJsonObject properties;
+        QJsonObject question;
+        question.insert(QStringLiteral("type"), QStringLiteral("string"));
+        question.insert(QStringLiteral("description"), QStringLiteral("One short question"));
+        QJsonObject options;
+        options.insert(QStringLiteral("type"), QStringLiteral("array"));
+        QJsonObject items;
+        items.insert(QStringLiteral("type"), QStringLiteral("string"));
+        options.insert(QStringLiteral("items"), items);
+        options.insert(QStringLiteral("description"), QStringLiteral("Two or three short choices"));
+        properties.insert(QStringLiteral("question"), question);
+        properties.insert(QStringLiteral("options"), options);
+        parameters.insert(QStringLiteral("properties"), properties);
+        parameters.insert(QStringLiteral("required"),
+                          QJsonArray{QStringLiteral("question"), QStringLiteral("options")});
+        QJsonObject fn;
+        fn.insert(QStringLiteral("name"), QStringLiteral("ask_user"));
+        fn.insert(QStringLiteral("description"),
+                  QStringLiteral("Ask the user one question before writing Forth, when the request is too broad to "
+                                 "answer (buffer size, file versus memory, vocabulary). Provide 2 or 3 short options. "
+                                 "Call this at most once per Ask, then write the reply from the user's answer. Do not "
+                                 "call it for a request that is already specific."));
+        fn.insert(QStringLiteral("parameters"), parameters);
+        QJsonObject tool;
+        tool.insert(QStringLiteral("type"), QStringLiteral("function"));
+        tool.insert(QStringLiteral("function"), fn);
+        tools.append(tool);
+    }
 
     QString toolSystem = system;
     toolSystem += QStringLiteral(
-        "\nYou may call tools when they help answer accurately: stack_effect, web_search, fetch_url, library_search.\n"
+        "\nYou may call tools when they help answer accurately: stack_effect, web_search, fetch_url, library_search, "
+        "search_reference, ask_user.\n"
         "You may call stack_effect to check a definition you are about to write. Pass the colon definition, or a "
         "fragment such as DUP +. Copy a comment marked copy. If the result says not inferred, say so instead of "
         "guessing a stack comment.\n"
         "Prefer library_search for local Sample/Reference knowledge; use web_search or fetch_url only when Library "
         "is insufficient.\n"
+        "search_reference reads only the open reference file. Use it when the caret excerpt does not contain the "
+        "word you need.\n"
+        "If the request is too broad to write Forth, call ask_user once with 2 or 3 options, wait for the answer, "
+        "then write the reply. Do not call ask_user more than once.\n"
         "After tools return, ground the answer in tool and Library results. Do not invent tool results, word names, "
         "or stack diagrams. A Stack model result overrides a Library excerpt for that definition.\n"
         "If library_search returns nothing useful, say so rather than fabricating EditForthWin APIs.\n");
@@ -906,6 +957,56 @@ QString AskForthPanel::Worker::runTools(const QVariantMap &job, const QString &s
                                            query.isEmpty() ? argText : query, 8, 8000,
                                            job.value(QStringLiteral("mode")).toString(),
                                            job.value(QStringLiteral("lines")).toInt(), &libNote, m_cancel, net());
+            } else if (name == QLatin1String("search_reference")) {
+                const QString path = job.value(QStringLiteral("referencePath")).toString();
+                if (path.isEmpty())
+                    toolResult = QStringLiteral("No reference file is selected.");
+                else
+                    toolResult = AskForthSession::searchReference(query.isEmpty() ? argText : query, path,
+                                                                  job.value(QStringLiteral("referenceText")).toString());
+            } else if (name == QLatin1String("ask_user")) {
+                if (m_askedUser) {
+                    toolResult = QStringLiteral(
+                        "Only one question is allowed for this Ask. Write the reply from the user's earlier answer.");
+                } else {
+                    QString question = argObj.value(QStringLiteral("question")).toString().trimmed();
+                    if (question.size() > 500)
+                        question.truncate(500);
+                    QStringList options;
+                    const QJsonValue rawOptions = argObj.value(QStringLiteral("options"));
+                    const auto takeOption = [&](const QString &raw) {
+                        const QString option = raw.trimmed().left(80);
+                        if (option.isEmpty() || options.contains(option) || options.size() >= 3)
+                            return;
+                        options << option;
+                    };
+                    if (rawOptions.isArray()) {
+                        for (const QJsonValue &item : rawOptions.toArray())
+                            takeOption(item.toString());
+                    } else if (rawOptions.isString()) {
+                        for (const QString &item : rawOptions.toString().split(QLatin1Char(',')))
+                            takeOption(item);
+                    }
+                    if (question.isEmpty()) {
+                        toolResult = QStringLiteral("Error: missing question");
+                    } else if (m_host.isNull()) {
+                        toolResult = QStringLiteral("The user did not answer.");
+                    } else {
+                        QString answer;
+                        QMetaObject::invokeMethod(m_host.data(), "waitForUserAnswer", Qt::BlockingQueuedConnection,
+                                                  Q_RETURN_ARG(QString, answer), Q_ARG(QString, question),
+                                                  Q_ARG(QStringList, options));
+                        if (m_cancel.load())
+                            return last;
+                        const QString clean = answer.trimmed();
+                        if (clean.isEmpty())
+                            toolResult = QStringLiteral("The user did not answer.");
+                        else {
+                            toolResult = QStringLiteral("User answered: %1").arg(clean);
+                            m_askedUser = true;
+                        }
+                    }
+                }
             } else {
                 toolResult = QStringLiteral("unknown tool");
             }
@@ -970,6 +1071,7 @@ QString AskForthPanel::Worker::runTools(const QVariantMap &job, const QString &s
 
 void AskForthPanel::Worker::start(const QVariant &payload) {
     m_cancel.store(false);
+    m_askedUser = false;
     const QVariantMap job = payload.toMap();
     const QString kind = job.value(QStringLiteral("kind")).toString();
     if (kind == QLatin1String("agent")) {
@@ -1218,6 +1320,8 @@ void AskForthPanel::Worker::start(const QVariant &payload) {
         emit failed(QStringLiteral("The model returned an empty reply."));
         return;
     }
+    if (job.value(QStringLiteral("contextClipped")).toBool())
+        note += QStringLiteral(" · context clipped");
     emit bodyChanged(full);
     emit finished(full.trimmed(), note);
 }
@@ -1276,6 +1380,7 @@ AskForthPanel::AskForthPanel(QWidget *parent) : QWidget(parent) {
     });
     m_thread = new QThread(this);
     m_worker = new Worker;
+    m_worker->setHost(this);
     m_worker->moveToThread(m_thread);
     connect(m_worker, &Worker::statusText, this, [this](const QString &text) {
         if (!m_stopped)
@@ -1420,6 +1525,8 @@ QWidget *helpMark(const QString &title, const QString &plain, QWidget *parent,
         icon->setPixmap(dialog.style()->standardIcon(QStyle::SP_MessageBoxInformation).pixmap(QSize(32, 32)));
         icon->setAlignment(Qt::AlignTop);
         auto *text = new QLabel(plain, &dialog);
+        if (plain.contains(QStringLiteral("<b>")))
+            text->setTextFormat(Qt::RichText);
         text->setWordWrap(true);
         text->setTextInteractionFlags(Qt::TextSelectableByMouse);
         text->setAlignment(Qt::AlignLeft | Qt::AlignTop);
@@ -1467,11 +1574,20 @@ void AskForthPanel::buildUi() {
     auto *askHelp = helpMark(
         QStringLiteral("Ask Forth"),
         QStringLiteral(
+            "Chat and Stack Picture share this panel. Chat types a prompt and writes the reply. Stack Picture "
+            "shows the data stack at the caret and the catalog words that can come next. The list does not insert text.\n\n"
             "Type a Prompt and click Ask. The reply streams into Documents/EditForthWin/AskForth/AskForth-N.fth. "
             "Later Asks keep that same file: earlier drafts stay as line comments, and only the newest section "
-            "is live Forth. New session keeps the old file and starts a new one on the next Ask. Renaming, moving, "
-            "or Save As of that file also starts a new session. Reference is an open tab, read only. "
-            "Library defaults to Library/Sample.\n\n"
+            "is live Forth. New session keeps the old file and starts a new one on the next Ask. Recent reopens an "
+            "older AskForth file. Previous draft makes the last commented-out section the live Forth again. "
+            "Renaming, moving, or Save As of that file also starts a new session.\n\n"
+            "Reference is an optional read-only file already open in the editor. Ask sends the lines around that "
+            "file's caret and never writes the file. Skill adds a short instruction set (/explain, /word, /review, "
+            "/port). A prompt that starts with one of those slashes uses it for that Ask. Edit the text under "
+            "Documents/EditForthWin/Library/AskForth/. Rules in Documents/EditForthWin/AskForth/INSTRUCTIONS.txt "
+            "are included on every Ask.\n\n"
+            "With Tool agent on, the model may ask one question before it writes. Pick an option or type an answer. "
+            "It may also search the reference file. Library defaults to Library/Sample.\n\n"
             "Local Ask needs Ollama (https://ollama.com) and a chat model: ollama pull qwen2.5-coder:7b. "
             "SpaceXAI uses Models… and the XAI_API_KEY environment variable, or a key saved for that profile. "
             "Models… sets an Ollama context window. The default is 32K. OpenAI-compatible calls do not send it. "
@@ -1606,15 +1722,119 @@ void AskForthPanel::buildUi() {
     modelRow->addWidget(new QLabel(QStringLiteral("Model"), this));
     modelRow->addWidget(m_models, 1);
     modelRow->addWidget(models);
+    const QString info = QString(QChar(0x24D8));
     auto *libRow = new QHBoxLayout;
-    libRow->addWidget(m_library, 1);
+    libRow->addWidget(m_library);
     libRow->addWidget(m_libraryButton);
-    auto *promptLabel = new QLabel(QStringLiteral("Prompt"), this);
+    libRow->addStretch(1);
+    libRow->addWidget(helpMark(
+        QStringLiteral("Include Library context"),
+        QStringLiteral("Leave on for everyday Ask. Pulls matching .fth/.txt/.md from Library… (default Sample) plus "
+                       "System/Reference (Forth 2012). Point Library… at the EditForthWin project for app questions. "
+                       "Best when you want answers that match local samples, docs, and source."),
+        this, info));
+    auto *urlRow = new QHBoxLayout;
+    urlRow->addWidget(m_urls);
+    urlRow->addStretch(1);
+    urlRow->addWidget(helpMark(
+        QStringLiteral("Fetch URLs in Prompt"),
+        QStringLiteral("Leave on when the Prompt has http(s) links, or for word lookups (DUP, what does OPEN-FILE) so "
+                       "forth-standard.org can auto-boost. Turn off to stay offline aside from Ollama. Ignored while "
+                       "Tool agent is on."),
+        this, info));
+    auto *webRow = new QHBoxLayout;
+    webRow->addWidget(m_web);
+    webRow->addStretch(1);
+    webRow->addWidget(helpMark(
+        QStringLiteral("Include web search"),
+        QStringLiteral("Turn on only when Library is not enough. Searches DuckDuckGo Lite and adds top hits. Default "
+                       "off, uses the network. Disabled while Tool agent is on (the model can call web_search itself)."),
+        this, info));
+    auto *toolRow = new QHBoxLayout;
+    toolRow->addWidget(m_tools);
+    toolRow->addStretch(1);
+    toolRow->addWidget(helpMark(
+        QStringLiteral("Tool agent"),
+        QStringLiteral("Turn on when you want the model to decide to search, fetch a URL, dig in Library, search the "
+                       "reference file, or ask one question before answering. Slower; needs a tools-capable model. "
+                       "Use Show Agent Transcript to see tool steps. Default off."),
+        this, info));
+    m_skill = new QComboBox(this);
+    m_skill->addItem(QStringLiteral("(none)"), QString());
+    m_skill->addItem(QStringLiteral("Explain"), QStringLiteral("explain"));
+    m_skill->addItem(QStringLiteral("Word"), QStringLiteral("word"));
+    m_skill->addItem(QStringLiteral("Review"), QStringLiteral("review"));
+    m_skill->addItem(QStringLiteral("Port"), QStringLiteral("port"));
+    m_skill->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    const int skillIndex = m_skill->findData(settings.value(QStringLiteral("askForthSkill")).toString());
+    m_skill->setCurrentIndex(skillIndex < 0 ? 0 : skillIndex);
+    m_skill->setToolTip(QStringLiteral(
+        "Instruction set for this Ask. A prompt that starts with /explain, /word, /review, or /port uses that skill "
+        "instead. Edit Documents/EditForthWin/Library/AskForth/<skill>.txt. "
+        "Documents/EditForthWin/AskForth/INSTRUCTIONS.txt is included on every Ask."));
+    connect(m_skill, qOverload<int>(&QComboBox::activated), this, [this](int index) {
+        QSettings().setValue(QStringLiteral("askForthSkill"), m_skill->itemData(index).toString());
+    });
+    m_recent = new QPushButton(QStringLiteral("Recent"), this);
+    m_recent->setToolTip(QStringLiteral("Reopen an AskForth file. The label is the first prompt. The next Ask continues that file."));
+    connect(m_recent, &QPushButton::clicked, this, &AskForthPanel::openRecent);
+    m_previous = new QPushButton(QStringLiteral("Previous draft"), this);
+    m_previous->setToolTip(QStringLiteral(
+        "Make the last commented-out draft the live section. The current live section becomes a comment."));
+    connect(m_previous, &QPushButton::clicked, this, &AskForthPanel::promoteDraft);
     auto *promptRow = new QHBoxLayout;
     promptRow->setContentsMargins(0, 0, 0, 0);
-    promptRow->addWidget(promptLabel, 0, Qt::AlignBottom);
+    promptRow->addWidget(new QLabel(QStringLiteral("Prompt"), this));
+    promptRow->addWidget(new QLabel(QStringLiteral("Skill"), this));
+    promptRow->addWidget(m_skill);
+    promptRow->addWidget(helpMark(
+        QStringLiteral("Skill"),
+        QStringLiteral("<b>(none)</b> adds no skill. The Ask uses the usual Forth assistant rules. "
+                       "Documents/EditForthWin/AskForth/INSTRUCTIONS.txt is still included.<br><br>"
+                       "<b>Explain</b> names each word in the request, gives its stack effect ( before -- after ), and "
+                       "says what it does. A short example stays in a line comment.<br><br>"
+                       "<b>Word</b> writes one loadable colon definition, with a stack comment, in a ```forth fence. "
+                       "Cells are 64-bit. A buffer uses CREATE / ALLOT.<br><br>"
+                       "<b>Review</b> comments on the reference file: stack effects, undefined words, and control flow. "
+                       "The notes stay in the Ask Forth reply, with path:line when a line number is available.<br><br>"
+                       "<b>Port</b> writes the request as EditForth / 64Forth (ANS-style, 64-bit cells). It prefers "
+                       "high-level Forth and CREATE / ALLOT. After boot the search order is FORTH FORTH. A word it "
+                       "cannot map is named, and a missing name is left unnamed.<br><br>"
+                       "A prompt that starts with /explain, /word, /review, or /port uses that skill for this Ask. "
+                       "The menu is the default when the prompt has no slash. Edit the text in "
+                       "Documents/EditForthWin/Library/AskForth/&lt;skill&gt;.txt."),
+        this, info));
     promptRow->addStretch(1);
+    promptRow->addWidget(m_recent);
+    promptRow->addWidget(m_previous);
     promptRow->addWidget(output);
+    m_questionBox = new QWidget(this);
+    auto *questionLayout = new QVBoxLayout(m_questionBox);
+    questionLayout->setContentsMargins(0, 0, 0, 0);
+    m_question = new QLabel(m_questionBox);
+    m_question->setWordWrap(true);
+    m_question->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto *optionHost = new QWidget(m_questionBox);
+    m_optionRow = new QHBoxLayout(optionHost);
+    m_optionRow->setContentsMargins(0, 0, 0, 0);
+    m_answerEdit = new QLineEdit(m_questionBox);
+    m_answerEdit->setPlaceholderText(QStringLiteral("Or type an answer"));
+    auto *answerButton = new QPushButton(QStringLiteral("Answer"), m_questionBox);
+    auto *answerRow = new QHBoxLayout;
+    answerRow->addWidget(m_answerEdit, 1);
+    answerRow->addWidget(answerButton);
+    questionLayout->addWidget(m_question);
+    questionLayout->addWidget(optionHost);
+    questionLayout->addLayout(answerRow);
+    m_questionBox->hide();
+    const auto submitAnswer = [this] {
+        if (m_answerLoop == nullptr)
+            return;
+        m_answer = m_answerEdit->text();
+        m_answerLoop->quit();
+    };
+    connect(answerButton, &QPushButton::clicked, this, submitAnswer);
+    connect(m_answerEdit, &QLineEdit::returnPressed, this, submitAnswer);
     auto *statusRow = new QHBoxLayout;
     auto *statusCol = new QVBoxLayout;
     statusCol->addWidget(m_file);
@@ -1635,6 +1855,7 @@ void AskForthPanel::buildUi() {
     promptStack->setContentsMargins(0, 0, 0, 0);
     promptStack->setSpacing(2);
     promptStack->addLayout(promptRow);
+    promptStack->addWidget(m_questionBox);
     promptStack->addWidget(m_prompt, 1);
     topLayout->addLayout(promptStack, 1);
     topLayout->addLayout(statusRow);
@@ -1673,29 +1894,116 @@ void AskForthPanel::buildUi() {
     titleRow->addWidget(askHelp, 0, Qt::AlignVCenter);
     titleRow->addStretch(1);
     titleRow->addWidget(m_place);
-    auto *box = new QVBoxLayout(this);
-    box->setContentsMargins(8, 8, 8, 8);
-    box->addLayout(titleRow);
-    box->addWidget(m_banner);
-    box->addLayout(modelRow);
-    box->addWidget(m_caption);
-    box->addLayout(libRow);
-    box->addWidget(m_urls);
-    box->addWidget(m_web);
-    box->addWidget(m_tools);
+    m_chatPage = new QPushButton(QStringLiteral("Chat"), this);
+    m_picturePage = new QPushButton(QStringLiteral("Stack Picture"), this);
+    m_chatPage->setCheckable(true);
+    m_picturePage->setCheckable(true);
+    m_chatPage->setChecked(true);
+    auto *pages = new QButtonGroup(this);
+    pages->setExclusive(true);
+    pages->addButton(m_chatPage, 0);
+    pages->addButton(m_picturePage, 1);
+    connect(pages, &QButtonGroup::idClicked, this, &AskForthPanel::showPage);
+    auto *switchRow = new QHBoxLayout;
+    switchRow->setContentsMargins(0, 0, 0, 0);
+    switchRow->addWidget(m_chatPage);
+    switchRow->addWidget(m_picturePage);
+    switchRow->addStretch(1);
+
+    auto *chat = new QWidget(this);
+    auto *chatLayout = new QVBoxLayout(chat);
+    chatLayout->setContentsMargins(0, 0, 0, 0);
+    chatLayout->addWidget(m_banner);
+    chatLayout->addLayout(modelRow);
+    chatLayout->addWidget(m_caption);
+    chatLayout->addLayout(libRow);
+    chatLayout->addLayout(urlRow);
+    chatLayout->addLayout(webRow);
+    chatLayout->addLayout(toolRow);
     auto *referenceRow = new QHBoxLayout;
-    referenceRow->addWidget(new QLabel(QStringLiteral("Reference"), this));
+    referenceRow->addWidget(new QLabel(QStringLiteral("Reference"), chat));
     referenceRow->addWidget(
         helpMark(QStringLiteral("Reference"),
                  QStringLiteral(
-                     "Open a source file in the editor then select the file in the dropdown to the right to make "
-                     "it the reference file for this Ask Forth chat session. The Reference file remains active "
-                     "until deselected. Click \"New session\" to make Ask Forth start a new question/Answer session."),
-                 this, QStringLiteral("i")),
+                     "Open a source file in the editor, then choose it here. Ask Forth sends the lines around that "
+                     "file's caret and does not write the file. The choice stays until you pick (none). Recent "
+                     "reopens an older session. Previous draft restores the last commented-out answer. New session "
+                     "starts a new file on the next Ask."),
+                 this, info),
         0, Qt::AlignVCenter);
     referenceRow->addWidget(m_reference, 1);
-    box->addLayout(referenceRow);
-    box->addWidget(m_promptSplit, 1);
+    chatLayout->addLayout(referenceRow);
+    chatLayout->addWidget(m_promptSplit, 1);
+
+    auto *picture = new QWidget(this);
+    auto *pictureLayout = new QVBoxLayout(picture);
+    pictureLayout->setContentsMargins(0, 0, 0, 0);
+    auto *pictureTitle = new QHBoxLayout;
+    auto *pictureName = new QLabel(QStringLiteral("Stack Picture"), picture);
+    QFont pictureFont = pictureName->font();
+    pictureFont.setBold(true);
+    pictureName->setFont(pictureFont);
+    pictureTitle->addWidget(pictureName);
+    pictureTitle->addWidget(helpMark(
+        QStringLiteral("Stack Picture"),
+        QStringLiteral(
+            "Put the caret in a colon definition in the open .fth, .fs, or .f file. An untitled buffer counts too.\n\n"
+            "The left side is the data stack after the word just before the caret. Arguments read bottom to top, and "
+            "the top of stack is the rightmost name. The right side lists catalog words whose inputs match that "
+            "stack. A word that consumes more of the stack is listed first.\n\n"
+            "The caret in the middle of a word stops before that word. The letters already typed keep only the names "
+            "that start with them.\n\n"
+            "An unknown word, EXECUTE, CATCH, or a path that does not continue clears the list. The list does not "
+            "insert text."),
+        this, info));
+    pictureTitle->addStretch(1);
+    pictureLayout->addLayout(pictureTitle);
+    m_pictureHeadline = new QLabel(picture);
+    m_pictureHeadline->setWordWrap(true);
+    m_pictureNote = new QLabel(picture);
+    m_pictureNote->setWordWrap(true);
+    pictureLayout->addWidget(m_pictureHeadline);
+    pictureLayout->addWidget(m_pictureNote);
+    auto *columns = new QHBoxLayout;
+    auto *stackCol = new QVBoxLayout;
+    stackCol->addWidget(new QLabel(QStringLiteral("Stack"), picture));
+    auto *stackScroll = new QScrollArea(picture);
+    stackScroll->setWidgetResizable(true);
+    m_stackBody = new QLabel(stackScroll);
+    m_stackBody->setFont(QFont(QStringLiteral("Consolas"), 10));
+    m_stackBody->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_stackBody->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    m_stackBody->setWordWrap(true);
+    stackScroll->setWidget(m_stackBody);
+    stackScroll->setMinimumWidth(100);
+    stackScroll->setMaximumWidth(200);
+    stackCol->addWidget(stackScroll, 1);
+    auto *wordCol = new QVBoxLayout;
+    m_wordHeading = new QLabel(QStringLiteral("Words"), picture);
+    wordCol->addWidget(m_wordHeading);
+    auto *wordScroll = new QScrollArea(picture);
+    wordScroll->setWidgetResizable(true);
+    m_wordBody = new QLabel(wordScroll);
+    m_wordBody->setFont(QFont(QStringLiteral("Consolas"), 10));
+    m_wordBody->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_wordBody->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    m_wordBody->setWordWrap(true);
+    wordScroll->setWidget(m_wordBody);
+    wordCol->addWidget(wordScroll, 1);
+    columns->addLayout(stackCol);
+    columns->addLayout(wordCol, 1);
+    pictureLayout->addLayout(columns, 1);
+
+    m_pages = new QStackedWidget(this);
+    m_pages->addWidget(chat);
+    m_pages->addWidget(picture);
+    auto *box = new QVBoxLayout(this);
+    box->setContentsMargins(8, 8, 8, 8);
+    box->addLayout(titleRow);
+    box->addLayout(switchRow);
+    box->addWidget(m_pages, 1);
+    refreshPicture();
+    refreshDraftButton();
 
     m_esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     m_esc->setContext(Qt::WidgetWithChildrenShortcut);
@@ -1736,6 +2044,80 @@ void AskForthPanel::setOpenTabs(const std::function<QStringList()> &tabs) { m_op
 
 void AskForthPanel::setTabReader(const std::function<bool(const QString &path, QString *text)> &reader) {
     m_tabReader = reader;
+}
+
+void AskForthPanel::setCaretReader(
+    const std::function<bool(const QString &path, QString *text, int *caret)> &reader) {
+    m_caretReader = reader;
+}
+
+void AskForthPanel::noteCaret(const QString &path, const QString &text, int caret) {
+    m_caretPath = path;
+    m_caretText = text;
+    m_caret = caret;
+    m_hasCaret = true;
+    if (m_pages != nullptr && m_pages->currentIndex() == 1)
+        refreshPicture();
+}
+
+void AskForthPanel::showPage(int page) {
+    if (m_pages == nullptr)
+        return;
+    m_pages->setCurrentIndex(page == 1 ? 1 : 0);
+    if (page == 1)
+        refreshPicture();
+}
+
+void AskForthPanel::refreshPicture() {
+    if (m_pictureHeadline == nullptr)
+        return;
+    ForthStackCatalog::Picture picture;
+    if (!m_hasCaret) {
+        picture.note = QStringLiteral("Open a Forth file and put the caret in a colon definition.");
+    } else {
+        const QString ext = QFileInfo(m_caretPath).suffix().toLower();
+        const bool forth = m_caretPath.isEmpty() || ext == QLatin1String("fth") || ext == QLatin1String("fs") ||
+                           ext == QLatin1String("f");
+        if (!forth)
+            picture.note = QStringLiteral("%1 is not a Forth source file.").arg(QFileInfo(m_caretPath).fileName());
+        else
+            picture = ForthStackEffect::picture(m_caretText, m_caret);
+    }
+    m_pictureHeadline->setText(picture.headline());
+    const bool columns = picture.showsColumns();
+    m_pictureNote->setVisible(columns && !picture.note.isEmpty());
+    m_pictureNote->setText(picture.note);
+    m_pictureNote->setStyleSheet(picture.offersWords ? QStringLiteral("color: palette(mid);")
+                                                     : QStringLiteral("color: #9a4d00;"));
+    if (!columns) {
+        m_stackBody->clear();
+        m_wordBody->clear();
+        m_wordHeading->setText(QStringLiteral("Words"));
+        return;
+    }
+    QString stack = picture.stackText;
+    if (stack.isEmpty())
+        stack = picture.offersWords ? QStringLiteral("( empty )") : QStringLiteral("—");
+    m_stackBody->setText(stack);
+    const QVector<ForthStackCatalog::Word> menu =
+        picture.offersWords ? ForthStackCatalog::fitting(picture.items, picture.partial)
+                            : QVector<ForthStackCatalog::Word>{};
+    if (!picture.offersWords) {
+        m_wordHeading->setText(QStringLiteral("Words"));
+        m_wordBody->setText(QStringLiteral("No words are offered."));
+        return;
+    }
+    const QString noun = menu.size() == 1 ? QStringLiteral("word") : QStringLiteral("words");
+    m_wordHeading->setText(picture.partial.isEmpty()
+                               ? QStringLiteral("Words · %1 %2").arg(menu.size()).arg(noun)
+                               : QStringLiteral("Words starting with %1 · %2 %3")
+                                     .arg(picture.partial)
+                                     .arg(menu.size())
+                                     .arg(noun));
+    QStringList rows;
+    for (const ForthStackCatalog::Word &word : menu)
+        rows << word.name + QLatin1Char('\n') + word.comment;
+    m_wordBody->setText(rows.join(QStringLiteral("\n\n")));
 }
 
 bool AskForthPanel::eventFilter(QObject *watched, QEvent *event) {
@@ -1818,6 +2200,13 @@ void AskForthPanel::setBusy(bool busy, const QString &askTitle) {
     m_ask->setEnabled(!busy && !m_prompt->toPlainText().trimmed().isEmpty());
     if (m_newSession != nullptr)
         m_newSession->setEnabled(!busy);
+    if (m_recent != nullptr)
+        m_recent->setEnabled(!busy);
+    if (m_skill != nullptr)
+        m_skill->setEnabled(!busy);
+    if (!busy)
+        m_turnSkill.clear();
+    refreshDraftButton();
     if (m_reference != nullptr)
         m_reference->setEnabled(!busy);
     m_enhance->setEnabled(!busy && !m_reply.trimmed().isEmpty());
@@ -1968,9 +2357,8 @@ void AskForthPanel::editLibrary() {
     chars->setSingleStep(1000);
     chars->setValue(opts.chars);
     auto *note = new QLabel(QStringLiteral(
-        "Hybrid blends nomic-embed-text similarity with keyword scores. Semantic uses the embed index only. "
-        "Keyword stays on token search. The index is built on local Ollama (~274 MB) and includes Library/Reference. "
-        "Until it is ready, Ask falls back to keyword and the status line says so."),
+                                "The index is built on local Ollama and includes Library/Reference. Until it is ready, "
+                                "Ask falls back to keyword and the status line says so."),
                             &dialog);
     note->setWordWrap(true);
     auto *indexStatus = new QLabel(&dialog);
@@ -1989,7 +2377,20 @@ void AskForthPanel::editLibrary() {
     folderRow->addWidget(browse);
     auto *form = new QFormLayout;
     form->addRow(QStringLiteral("Folder"), folderRow);
-    form->addRow(QStringLiteral("Retrieve"), mode);
+    auto *modeRow = new QWidget(&dialog);
+    auto *modeLayout = new QHBoxLayout(modeRow);
+    modeLayout->setContentsMargins(0, 0, 0, 0);
+    modeLayout->addWidget(mode, 1);
+    modeLayout->addWidget(helpMark(
+        QStringLiteral("Retrieve mode"),
+        QStringLiteral("<b>Keyword</b> scores the prompt's words against the Library files. It does not use an embed index.<br><br>"
+                       "<b>Semantic</b> ranks passages by meaning with nomic-embed-text through local Ollama. Rebuild "
+                       "Index… builds that index. If the index is missing, or the embed fails, Ask uses keyword search instead.<br><br>"
+                       "<b>Hybrid</b> is the usual choice. It blends the Semantic score with the Keyword score, and a "
+                       "passage that matches both ranks higher. It uses the same embed index. If that index is missing, "
+                       "or the embed fails, Ask uses keyword search until the index is ready."),
+        &dialog, QString(QChar(0x24D8))));
+    form->addRow(QStringLiteral("Retrieve"), modeRow);
     form->addRow(QStringLiteral("Max snippets"), snippets);
     form->addRow(QStringLiteral("Context lines"), lines);
     form->addRow(QStringLiteral("Max characters"), chars);
@@ -2310,6 +2711,11 @@ QStringList AskForthPanel::sessionSettingLines() const {
         lines << QStringLiteral("Include web search: on");
     if (m_tools != nullptr && m_tools->isChecked())
         lines << QStringLiteral("Tool agent: on");
+    if (!m_turnSkill.isEmpty())
+        lines << QStringLiteral("Skill: %1").arg(AskForthSession::skillTitle(m_turnSkill));
+    QFile instructions(askDirectory() + QStringLiteral("/INSTRUCTIONS.txt"));
+    if (instructions.open(QIODevice::ReadOnly) && !QString::fromUtf8(instructions.readAll()).trimmed().isEmpty())
+        lines << QStringLiteral("Instructions: on");
     return lines;
 }
 
@@ -2428,13 +2834,16 @@ bool AskForthPanel::prepareContinuation(const QString &newPrompt, bool hasPrompt
     const AskForthSession::Document parsed = AskForthSession::parse(previous);
     QVector<AskForthSession::Entry> entries = parsed.entries;
     if (hasPrompt) {
-        m_preface = AskForthSession::modelPreface(parsed.entries, parsed.live);
+        const AskForthSession::Preface preface = AskForthSession::modelPreface(parsed.entries, parsed.live);
+        m_preface = preface.text;
+        m_prefaceClipped = preface.clipped;
         AskForthSession::Entry entry;
         entry.text = newPrompt;
         entry.reference = reference;
         entries.append(entry);
     } else {
         m_preface.clear();
+        m_prefaceClipped = false;
     }
     if (!enhanceNote.isEmpty()) {
         AskForthSession::Entry note;
@@ -2506,13 +2915,16 @@ QString AskForthPanel::stackModelReport(const QString &user) const {
     return ForthStackEffect::report(text);
 }
 
-QString AskForthPanel::sessionContext(const QString &reference) const {
+QString AskForthPanel::sessionContext(const QString &reference, bool *clipped) const {
     QString out;
     if (!m_preface.isEmpty())
         out += m_preface + QStringLiteral("\n\n");
-    const QString block = referenceBlock(reference);
-    if (!block.isEmpty())
-        out += block + QStringLiteral("\n\n");
+    if (m_prefaceClipped && clipped != nullptr)
+        *clipped = true;
+    const AskForthSession::Excerpt excerpt =
+        referenceForAsk(reference, m_tools != nullptr && m_tools->isChecked(), clipped);
+    if (!excerpt.text.isEmpty())
+        out += excerpt.text + QStringLiteral("\n\n");
     return out;
 }
 
@@ -2627,11 +3039,25 @@ void AskForthPanel::ask() {
         setStatus(QStringLiteral("Enter a question or capture editor context first."));
         return;
     }
+    const AskForthSession::SkillSplit split = AskForthSession::splitPrompt(prompt);
+    QString skill = split.skill;
+    QString modelPrompt = prompt;
+    if (!split.skill.isEmpty()) {
+        if (split.rest.isEmpty()) {
+            setStatus(QStringLiteral("Add a question after /%1.").arg(split.skill));
+            return;
+        }
+        modelPrompt = split.rest;
+    } else if (m_skill != nullptr) {
+        skill = m_skill->currentData().toString();
+    }
     const Profile profile = profileById(activeId());
     if (profile.provider == QLatin1String("openai") && resolveKey(profile.id).isEmpty()) {
         setStatus(QStringLiteral("No API key — open Models…, paste a key, and click Save (or export XAI_API_KEY)."));
         return;
     }
+    const AskForthSession::Excerpt instructions = instructionText();
+    m_turnSkill = skill;
     QString displaced;
     detachIfDisplaced(&displaced);
     m_transcript->clear();
@@ -2640,9 +3066,12 @@ void AskForthPanel::ask() {
     m_continued = sessionPresent();
     const QString fileHint = reference.isEmpty() ? QString() : QFileInfo(reference).fileName();
     if (m_continued) {
-        if (!prepareContinuation(prompt, true, reference, QString()))
+        if (!prepareContinuation(prompt, true, reference, QString())) {
+            m_turnSkill.clear();
             return;
+        }
     } else if (!prepareNewSession(prompt, reference)) {
+        m_turnSkill.clear();
         return;
     }
     m_stopped = false;
@@ -2653,9 +3082,28 @@ void AskForthPanel::ask() {
                                                                                : QStringLiteral("OpenAI-compat"),
                                     profile.model);
     setStatus(displaced + asking);
-    QVariantMap job = jobFor(profile, systemPrompt(fileHint, false, m_continued), prompt, prompt, false);
-    job.insert(QStringLiteral("session"), sessionContext(reference));
-    job.insert(QStringLiteral("stack"), stackModelReport(prompt));
+    QString system = systemPrompt(fileHint, false, m_continued);
+    if (!instructions.text.isEmpty())
+        system += QStringLiteral("\n\nUser instructions (Documents/EditForthWin/AskForth/INSTRUCTIONS.txt):\n") +
+                  instructions.text;
+    if (!skill.isEmpty()) {
+        const QString body = skillText(skill).trimmed();
+        if (!body.isEmpty())
+            system += QStringLiteral("\n\nSkill %1:\n").arg(AskForthSession::skillTitle(skill)) + body;
+    }
+    bool clipped = instructions.clipped;
+    QVariantMap job = jobFor(profile, system, modelPrompt, modelPrompt, false);
+    job.insert(QStringLiteral("session"), sessionContext(reference, &clipped));
+    job.insert(QStringLiteral("stack"), stackModelReport(modelPrompt));
+    job.insert(QStringLiteral("contextClipped"), clipped);
+    if (m_tools != nullptr && m_tools->isChecked() && !reference.isEmpty()) {
+        QString full;
+        readReference(reference, &full);
+        if (full.size() > 1000000)
+            full.truncate(1000000);
+        job.insert(QStringLiteral("referencePath"), reference);
+        job.insert(QStringLiteral("referenceText"), full);
+    }
     launch(job);
 }
 
@@ -2731,8 +3179,18 @@ void AskForthPanel::startEnhance(const QString &transcript) {
     const QString user = parts.join(QStringLiteral("\n\n"));
     QVariantMap job = jobFor(profile, systemPrompt(fileHint, true, true), user,
                              QStringList{prompt, prior, transcript}.join(QLatin1Char('\n')), true);
-    job.insert(QStringLiteral("session"), sessionContext(reference));
+    bool clipped = false;
+    const AskForthSession::Excerpt instructions = instructionText();
+    if (instructions.clipped)
+        clipped = true;
+    QString system = systemPrompt(fileHint, true, true);
+    if (!instructions.text.isEmpty())
+        system += QStringLiteral("\n\nUser instructions (Documents/EditForthWin/AskForth/INSTRUCTIONS.txt):\n") +
+                  instructions.text;
+    job.insert(QStringLiteral("system"), system);
+    job.insert(QStringLiteral("session"), sessionContext(reference, &clipped));
     job.insert(QStringLiteral("stack"), stackModelReport(user));
+    job.insert(QStringLiteral("contextClipped"), clipped);
     launch(job);
 }
 
@@ -2740,6 +3198,10 @@ void AskForthPanel::stop() {
     if (!m_busy)
         return;
     m_stopped = true;
+    if (m_answerLoop != nullptr)
+        m_answerLoop->quit();
+    if (m_worker != nullptr)
+        m_worker->noteCancel();
     QMetaObject::invokeMethod(m_worker, "cancel", Qt::QueuedConnection);
     m_paint->stop();
     if (!m_reply.isEmpty()) {
@@ -2752,6 +3214,251 @@ void AskForthPanel::stop() {
     }
     setBusy(false, QStringLiteral("Ask"));
     setStatus(QStringLiteral("Stopped."));
+}
+
+namespace {
+
+QString readWhole(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return QString();
+    return QString::fromUtf8(file.readAll());
+}
+
+QString shippedAskFile(const QString &name) {
+    const QString leaf = QStringLiteral("Library/AskForth/") + name;
+    const QString app = QCoreApplication::applicationDirPath();
+    const QStringList candidates = {
+        userRoot() + QLatin1Char('/') + leaf,
+        QDir(app).filePath(QStringLiteral("Resources/") + leaf),
+        QDir(app).filePath(QStringLiteral("../../../Forth/Resources/") + leaf),
+        QDir(app).filePath(QStringLiteral("../../../../Forth/Resources/") + leaf),
+    };
+    for (const QString &path : candidates) {
+        if (QFileInfo::exists(path))
+            return path;
+    }
+    return QString();
+}
+
+} // namespace
+
+QString AskForthPanel::readReference(const QString &path, QString *text) const {
+    QString body;
+    bool readable = false;
+    if (m_tabReader)
+        readable = m_tabReader(path, &body);
+    if (!readable)
+        body = readWhole(path);
+    readable = readable || QFileInfo::exists(path);
+    if (!readable && body.isEmpty() && !QFileInfo::exists(path)) {
+        if (text != nullptr)
+            text->clear();
+        return QString();
+    }
+    if (!readable) {
+        body = readWhole(path);
+        readable = QFileInfo::exists(path);
+    }
+    if (text != nullptr)
+        *text = body;
+    return readable ? path : QString();
+}
+
+AskForthSession::Excerpt AskForthPanel::referenceForAsk(const QString &path, bool tools, bool *clipped) const {
+    if (path.isEmpty())
+        return {};
+    QString text;
+    int caret = 0;
+    bool readable = false;
+    const QString want = QFileInfo(path).absoluteFilePath();
+    if (m_hasCaret && !m_caretPath.isEmpty() &&
+        QFileInfo(m_caretPath).absoluteFilePath().compare(want, Qt::CaseInsensitive) == 0) {
+        text = m_caretText;
+        caret = m_caret;
+        readable = true;
+    } else if (m_hasCaret && m_caretPath.isEmpty() && path.isEmpty()) {
+        text = m_caretText;
+        caret = m_caret;
+        readable = true;
+    } else if (m_caretReader && m_caretReader(path, &text, &caret)) {
+        readable = true;
+    } else {
+        readable = !readReference(path, &text).isEmpty();
+    }
+    const AskForthSession::TextWindow window = AskForthSession::excerptAroundCaret(text, caret);
+    AskForthSession::Excerpt excerpt = AskForthSession::referenceExcerpt(
+        path, text, readable, window.text, window.startLine, window.endLine, window.lineCount);
+    if (tools && excerpt.text.contains(QStringLiteral("around the caret")))
+        excerpt.text += QStringLiteral("\nsearch_reference can look up other lines in this file.");
+    if (clipped != nullptr && excerpt.clipped)
+        *clipped = true;
+    return excerpt;
+}
+
+QString AskForthPanel::skillText(const QString &id) const {
+    if (id.isEmpty())
+        return QString();
+    const QString path = shippedAskFile(id + QStringLiteral(".txt"));
+    const QString text = path.isEmpty() ? QString() : readWhole(path).trimmed();
+    if (!text.isEmpty())
+        return text;
+    return AskForthSession::skillBuiltin(id);
+}
+
+AskForthSession::Excerpt AskForthPanel::instructionText() const {
+    QDir().mkpath(askDirectory());
+    const QString path = askDirectory() + QStringLiteral("/INSTRUCTIONS.txt");
+    if (!QFileInfo::exists(path)) {
+        QString seeded = readWhole(shippedAskFile(QStringLiteral("INSTRUCTIONS.txt"))).trimmed();
+        if (seeded.isEmpty())
+            seeded = AskForthSession::defaultInstructions();
+        QSaveFile file(path);
+        if (file.open(QIODevice::WriteOnly)) {
+            file.write(seeded.toUtf8());
+            file.commit();
+        }
+    }
+    return AskForthSession::cappedInstructions(readWhole(path));
+}
+
+void AskForthPanel::recordQuestionAnswer(const QString &question, const QString &answer) {
+    if (m_edit.isNull() && m_openFile && !m_askPath.isEmpty())
+        m_edit = m_openFile(m_askPath);
+    if (m_edit.isNull())
+        return;
+    const AskForthSession::Document parsed = AskForthSession::parse(m_edit->toPlainText());
+    QVector<AskForthSession::Entry> entries = parsed.entries;
+    AskForthSession::Entry entry;
+    entry.text = QStringLiteral("Question: %1\nAnswer: %2").arg(question, answer);
+    entry.reference = effectiveReference();
+    entries.append(entry);
+    const Profile profile = profileById(activeId());
+    const QString sessionRef = entry.reference.isEmpty() ? AskForthSession::lastReference(entries) : entry.reference;
+    const QString header = AskForthSession::renderHeader(
+        profile.model, QString::number(profile.temperature, 'f', 2), sessionSettingLines(), sessionRef, entries);
+    const QString prefix = AskForthSession::renderPrefix(header, parsed.archive);
+    m_edit->setPlainText(prefix);
+    m_edit->document()->setModified(true);
+    m_bodyStart = prefix.size();
+    saveAskFile();
+}
+
+QString AskForthPanel::waitForUserAnswer(const QString &question, const QStringList &options) {
+    if (m_stopped || m_questionBox == nullptr || m_answerLoop != nullptr)
+        return QString();
+    showPage(0);
+    if (m_chatPage != nullptr)
+        m_chatPage->setChecked(true);
+    m_answer.clear();
+    m_question->setText(question);
+    while (QLayoutItem *item = m_optionRow->takeAt(0)) {
+        if (QWidget *widget = item->widget())
+            widget->deleteLater();
+        delete item;
+    }
+    for (const QString &option : options) {
+        auto *button = new QPushButton(option, m_questionBox);
+        m_optionRow->addWidget(button);
+        connect(button, &QPushButton::clicked, this, [this, option] {
+            if (m_answerLoop == nullptr)
+                return;
+            m_answer = option;
+            m_answerLoop->quit();
+        });
+    }
+    m_optionRow->addStretch(1);
+    m_answerEdit->clear();
+    m_questionBox->show();
+    setStatus(QStringLiteral("Question: %1").arg(question));
+    QEventLoop loop;
+    m_answerLoop = &loop;
+    loop.exec();
+    m_answerLoop = nullptr;
+    m_questionBox->hide();
+    if (m_stopped)
+        return QString();
+    const QString answer = m_answer.trimmed();
+    if (!answer.isEmpty())
+        recordQuestionAnswer(question, answer);
+    return answer;
+}
+
+void AskForthPanel::openRecent() {
+    if (m_busy || m_recent == nullptr)
+        return;
+    QDir dir(askDirectory());
+    const QFileInfoList files = dir.entryInfoList({QStringLiteral("AskForth-*.fth")}, QDir::Files, QDir::Time);
+    QMenu menu(this);
+    const QString current = m_askPath.isEmpty() ? QString() : QFileInfo(m_askPath).absoluteFilePath();
+    for (const QFileInfo &info : files) {
+        if (!current.isEmpty() && info.absoluteFilePath().compare(current, Qt::CaseInsensitive) == 0)
+            continue;
+        const QString label = AskForthSession::sessionMenuLabel(readWhole(info.absoluteFilePath()), info.fileName());
+        QAction *action = menu.addAction(label);
+        const QString path = info.absoluteFilePath();
+        connect(action, &QAction::triggered, this, [this, path] {
+            if (!m_openFile)
+                return;
+            CodeEdit *edit = m_openFile(path);
+            if (edit == nullptr)
+                return;
+            m_edit = edit;
+            rememberSession(path);
+            m_reply = AskForthSession::parse(edit->toPlainText()).live.trimmed();
+            if (m_enhance != nullptr)
+                m_enhance->setEnabled(!m_reply.isEmpty());
+            refreshDraftButton();
+            setStatus(QStringLiteral("Opened %1.").arg(QFileInfo(path).fileName()));
+        });
+    }
+    if (menu.isEmpty())
+        menu.addAction(files.isEmpty() ? QStringLiteral("No AskForth files") : QStringLiteral("No other AskForth files"))
+            ->setEnabled(false);
+    menu.exec(m_recent->mapToGlobal(QPoint(0, m_recent->height())));
+}
+
+void AskForthPanel::promoteDraft() {
+    if (m_busy)
+        return;
+    if (m_edit.isNull() && m_openFile && !m_askPath.isEmpty())
+        m_edit = m_openFile(m_askPath);
+    if (m_edit.isNull()) {
+        setStatus(QStringLiteral("No earlier draft."));
+        refreshDraftButton();
+        return;
+    }
+    const QString text = m_edit->toPlainText();
+    const AskForthSession::Document parsed = AskForthSession::parse(text);
+    QString archive;
+    QString live;
+    if (!AskForthSession::promotePreviousDraft(parsed.archive, parsed.live, &archive, &live)) {
+        setStatus(QStringLiteral("No earlier draft."));
+        refreshDraftButton();
+        return;
+    }
+    const QString next = AskForthSession::replacingBody(text, archive, live);
+    m_edit->setPlainText(next);
+    m_edit->document()->setModified(true);
+    const int liveAt = next.lastIndexOf(QStringLiteral("\\ --- live ---"));
+    m_bodyStart = liveAt < 0 ? next.size() : liveAt + QStringLiteral("\\ --- live ---\n").size();
+    m_reply = live.trimmed();
+    if (m_enhance != nullptr)
+        m_enhance->setEnabled(!m_reply.isEmpty());
+    saveAskFile();
+    refreshDraftButton();
+    setStatus(QStringLiteral("Previous draft is live."));
+}
+
+void AskForthPanel::refreshDraftButton() {
+    if (m_previous == nullptr)
+        return;
+    bool has = false;
+    if (!m_edit.isNull())
+        has = AskForthSession::hasEarlierDraft(m_edit->toPlainText());
+    else if (!m_askPath.isEmpty())
+        has = AskForthSession::hasEarlierDraft(readWhole(m_askPath));
+    m_previous->setEnabled(!m_busy && has);
 }
 
 #include "AskForth.moc"

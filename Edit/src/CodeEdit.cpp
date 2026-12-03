@@ -1,5 +1,7 @@
 #include "CodeEdit.h"
 
+#include "ForthSourceHighlight.h"
+
 #include <QColor>
 #include <QContextMenuEvent>
 #include <QFont>
@@ -24,8 +26,109 @@
 #include <QFileInfo>
 #include <QTextBlock>
 #include <QTextBrowser>
+#include <QTextCharFormat>
 #include <QTextCursor>
+#include <QToolTip>
 #include <QVBoxLayout>
+#include <QSyntaxHighlighter>
+
+class TipData : public QTextBlockUserData {
+public:
+    struct Span {
+        int start = 0;
+        int length = 0;
+        QString tip;
+    };
+    QVector<Span> spans;
+};
+
+class ForthHighlighter : public QSyntaxHighlighter {
+public:
+    explicit ForthHighlighter(QTextDocument *doc) : QSyntaxHighlighter(doc) {}
+
+    void setActive(bool on) {
+        if (m_active == on)
+            return;
+        m_active = on;
+        m_revision = -1;
+        rehighlight();
+    }
+
+protected:
+    void highlightBlock(const QString &) override {
+        if (!m_active || document() == nullptr) {
+            setCurrentBlockUserData(nullptr);
+            return;
+        }
+        if (document()->revision() != m_revision) {
+            m_runs = ForthSourceHighlight::paint(document()->toPlainText());
+            m_revision = document()->revision();
+        }
+        const int blockStart = currentBlock().position();
+        const int blockEnd = blockStart + currentBlock().length();
+        auto *tips = new TipData;
+        for (const ForthSourceHighlight::Run &run : m_runs) {
+            const int runEnd = run.location + run.length;
+            const int from = qMax(run.location, blockStart);
+            const int to = qMin(runEnd, blockEnd);
+            if (to <= from)
+                continue;
+            QTextCharFormat format;
+            switch (run.kind) {
+            case ForthSourceHighlight::Kind::Comment:
+                format.setForeground(QColor(128, 128, 128));
+                format.setFontItalic(true);
+                break;
+            case ForthSourceHighlight::Kind::String:
+                format.setForeground(QColor(0, 128, 0));
+                break;
+            case ForthSourceHighlight::Kind::Number:
+                format.setForeground(QColor(128, 0, 128));
+                break;
+            case ForthSourceHighlight::Kind::Definition:
+                format.setForeground(QColor(180, 0, 0));
+                format.setFontWeight(QFont::Bold);
+                break;
+            case ForthSourceHighlight::Kind::Conditional:
+                format.setForeground(QColor(200, 100, 0));
+                format.setFontWeight(QFont::Bold);
+                break;
+            case ForthSourceHighlight::Kind::Documented:
+                format.setForeground(QColor(0, 0, 180));
+                break;
+            case ForthSourceHighlight::Kind::Plain:
+                break;
+            }
+            if (run.kind != ForthSourceHighlight::Kind::Plain)
+                setFormat(from - blockStart, to - from, format);
+            if (!run.tip.isEmpty()) {
+                TipData::Span span;
+                span.start = from - blockStart;
+                span.length = to - from;
+                span.tip = run.tip;
+                tips->spans.append(span);
+            }
+        }
+        if (tips->spans.isEmpty()) {
+            delete tips;
+            setCurrentBlockUserData(nullptr);
+        } else {
+            setCurrentBlockUserData(tips);
+        }
+    }
+
+private:
+    bool m_active = true;
+    int m_revision = -1;
+    QVector<ForthSourceHighlight::Run> m_runs;
+};
+
+bool forthSourcePath(const QString &path) {
+    if (path.isEmpty())
+        return true;
+    const QString ext = QFileInfo(path).suffix().toLower();
+    return ext == QLatin1String("fth") || ext == QLatin1String("fs") || ext == QLatin1String("f");
+}
 
 class CodeEdit::Gutter : public QWidget {
 public:
@@ -50,7 +153,59 @@ CodeEdit::CodeEdit(QWidget *parent) : QPlainTextEdit(parent), m_gutter(new Gutte
 
     connect(this, &CodeEdit::blockCountChanged, this, [this](int) { updateGutterWidth(); });
     connect(this, &CodeEdit::updateRequest, this, &CodeEdit::updateGutter);
+    setMouseTracking(true);
+    viewport()->setMouseTracking(true);
     updateGutterWidth();
+    ensureHighlight();
+}
+
+void CodeEdit::setDocument(QTextDocument *document) {
+    QPlainTextEdit::setDocument(document);
+    ensureHighlight();
+}
+
+void CodeEdit::refreshHighlight() { ensureHighlight(); }
+
+void CodeEdit::ensureHighlight() {
+    QTextDocument *doc = document();
+    if (doc == nullptr)
+        return;
+    ForthHighlighter *highlighter = nullptr;
+    const QList<QSyntaxHighlighter *> found =
+        doc->findChildren<QSyntaxHighlighter *>(QString(), Qt::FindDirectChildrenOnly);
+    for (QSyntaxHighlighter *item : found) {
+        if (auto *forth = dynamic_cast<ForthHighlighter *>(item)) {
+            highlighter = forth;
+            break;
+        }
+    }
+    if (highlighter == nullptr)
+        highlighter = new ForthHighlighter(doc);
+    highlighter->setActive(forthSourcePath(property("path").toString()));
+}
+
+void CodeEdit::mouseMoveEvent(QMouseEvent *event) {
+    QPlainTextEdit::mouseMoveEvent(event);
+    const QTextCursor cursor = cursorForPosition(event->pos());
+    const int pos = cursor.positionInBlock();
+    QString tip;
+    if (auto *data = dynamic_cast<TipData *>(cursor.block().userData())) {
+        for (const TipData::Span &span : data->spans) {
+            if (pos >= span.start && pos < span.start + span.length) {
+                tip = span.tip;
+                break;
+            }
+        }
+    }
+    if (tip.isEmpty())
+        QToolTip::hideText();
+    else
+        QToolTip::showText(event->globalPosition().toPoint(), tip, viewport());
+}
+
+void CodeEdit::leaveEvent(QEvent *event) {
+    QToolTip::hideText();
+    QPlainTextEdit::leaveEvent(event);
 }
 
 void CodeEdit::setLineNumbersVisible(bool visible) {
@@ -784,6 +939,8 @@ void EditorPane::setDebugState(bool armed, bool paused) {
 
 void EditorPane::notePath(const QString &path) {
     m_path = path;
+    if (m_edit != nullptr)
+        m_edit->refreshHighlight();
     const QString ext = QFileInfo(path).suffix().toLower();
     const bool markdown = ext == QLatin1String("md") || ext == QLatin1String("markdown");
     if (markdown != m_markdown) {

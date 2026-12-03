@@ -1,3 +1,6 @@
+#include "ForthGlossary.h"
+#include "ForthSourceHighlight.h"
+#include "ForthStackCatalog.h"
 #include "ForthStackEffect.h"
 
 #include <QCoreApplication>
@@ -7,7 +10,9 @@ int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     QTextStream out(stdout);
     QTextStream err(stderr);
-    const QStringList fails = ForthStackEffect::selfCheckFailures();
+    QStringList fails = ForthStackEffect::selfCheckFailures();
+    fails << ForthStackCatalog::checkFailures();
+    fails << ForthSourceHighlight::selfCheckFailures();
     if (fails.isEmpty()) {
         out << "stack-check-ok\n";
         return 0;
